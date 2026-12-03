@@ -12,22 +12,38 @@ import type {
 // @ts-expect-error(serhalp) -- Remove once https://github.com/schnittstabil/merge-options/pull/28 is merged, or replace
 // this dependency.
 import mergeOptions from 'merge-options'
-import { z } from 'zod'
 
 import {
   FunctionConfig,
-  functionConfigShape,
-  serverRegion,
-  serverScale,
-  serverSize,
+  parseFunctionMemory,
+  parseFunctionRegion,
+  parseFunctionVcpu,
+  parseServerRegion,
+  parseServerScale,
+  parseServerSize,
+  type ServerRegion,
+  type ServerSize,
   withComputeResources,
 } from '../../../config.js'
 import { InvocationMode, INVOCATION_MODE } from '../../../function.js'
-import { rateLimit } from '../../../rate_limit.js'
+import { parseRateLimit, type RateLimit } from '../../../rate_limit.js'
 import { ensureArray } from '../../../utils/ensure_array.js'
 import { FunctionBundlingUserError } from '../../../utils/error.js'
 import { ExtendedRoute, Route, getRoutes } from '../../../utils/routes.js'
+import {
+  fail,
+  invalidTypeMessage,
+  isBoolean,
+  isFiniteNumber,
+  isObject,
+  isString,
+  isStringArray,
+  rejectUnrecognizedKeys,
+  validate,
+  type ValidationResult,
+} from '../../../utils/validation.js'
 import { RUNTIME } from '../../runtime.js'
+import { isNodeBundlerName } from '../bundlers/types.js'
 import type { BindingMethod } from '../parser/bindings.js'
 import { createBindingsMethod } from '../parser/bindings.js'
 import { parseObject, traverseNodes } from '../parser/exports.js'
@@ -55,61 +71,184 @@ interface FindISCDeclarationsOptions {
   isServer?: boolean
 }
 
-const httpMethod = z.enum(['GET', 'POST', 'PUT', 'PATCH', 'OPTIONS', 'DELETE', 'HEAD'])
-const httpMethods = z.preprocess((input) => (typeof input === 'string' ? input.toUpperCase() : input), httpMethod)
-const path = z.string().startsWith('/', { message: "Must start with a '/'" })
-const paths = z
-  .union([path, z.array(path)], { error: () => ({ message: 'Must be a string or array of strings' }) })
-  .transform(ensureArray)
-  .optional()
+const HTTP_METHODS = ['GET', 'POST', 'PUT', 'PATCH', 'OPTIONS', 'DELETE', 'HEAD'] as const
 
-export const inSourceConfig = functionConfigShape
-  .pick({
-    background: true,
-    externalNodeModules: true,
-    generator: true,
-    includedFiles: true,
-    ignoredNodeModules: true,
-    memory: true,
-    name: true,
-    nodeBundler: true,
-    nodeVersion: true,
-    region: true,
-    schedule: true,
-    timeout: true,
-    vcpu: true,
-  })
-  .extend({
-    method: z
-      .union([httpMethods, z.array(httpMethods)], {
-        error: () => ({ message: 'Must be a string or array of strings' }),
-      })
-      .transform(ensureArray)
-      .optional(),
-    path: paths,
-    excludedPath: paths,
-    preferStatic: z.boolean().optional().catch(undefined),
-    rateLimit: rateLimit.optional().catch(undefined),
-  })
-  .refine((cfg) => !(cfg.memory !== undefined && cfg.vcpu !== undefined), {
-    message: '`memory` and `vcpu` cannot both be set.',
-    path: ['vcpu'],
+type HTTPMethod = (typeof HTTP_METHODS)[number]
+
+const isHTTPMethod = (input: unknown): input is HTTPMethod => HTTP_METHODS.includes(input as HTTPMethod)
+
+const STRING_OR_ARRAY_MESSAGE = 'Must be a string or array of strings'
+
+const parseMethods = (input: unknown): HTTPMethod[] | undefined => {
+  if (input === undefined) {
+    return
+  }
+
+  const methods = ensureArray(input).map((method: unknown) => (isString(method) ? method.toUpperCase() : method))
+
+  return methods.every(isHTTPMethod) ? methods : fail(['method'], STRING_OR_ARRAY_MESSAGE)
+}
+
+const parsePaths = (input: unknown, key: string): string[] | undefined => {
+  if (input === undefined) {
+    return
+  }
+
+  if (!isString(input) && !isStringArray(input)) {
+    return fail([key], STRING_OR_ARRAY_MESSAGE)
+  }
+
+  const paths = ensureArray(input)
+  const invalidIndex = paths.findIndex((path) => !path.startsWith('/'))
+
+  if (invalidIndex !== -1) {
+    fail(isString(input) ? [key] : [key, invalidIndex], "Must start with a '/'")
+  }
+
+  return [...paths]
+}
+
+// Adds the given properties to `target`, leaving out the ones that are not
+// set.
+const assignDefined = <T extends object>(target: T, source: T): T => {
+  for (const [key, value] of Object.entries(source)) {
+    if (value !== undefined) {
+      target[key as keyof T] = value as T[keyof T]
+    }
+  }
+
+  return target
+}
+
+// An invalid list is replaced with an empty one, rather than being reported.
+const parseLenientStringArray = (input: unknown) => {
+  if (input === undefined) {
+    return
+  }
+
+  return isStringArray(input) ? [...input] : []
+}
+
+export type InSourceConfig = Pick<
+  FunctionConfig,
+  | 'background'
+  | 'externalNodeModules'
+  | 'generator'
+  | 'includedFiles'
+  | 'ignoredNodeModules'
+  | 'memory'
+  | 'name'
+  | 'nodeBundler'
+  | 'nodeVersion'
+  | 'region'
+  | 'schedule'
+  | 'timeout'
+  | 'vcpu'
+> & {
+  method?: HTTPMethod[]
+  path?: string[]
+  excludedPath?: string[]
+  preferStatic?: boolean
+  rateLimit?: RateLimit
+}
+
+/**
+ * Validates and normalizes the in-source configuration of a function. Unknown
+ * properties are discarded, and so are invalid values of most properties. The
+ * ones that affect how a function is deployed or invoked are reported instead.
+ */
+export const validateInSourceConfig = (input: unknown): ValidationResult<InSourceConfig> =>
+  validate(() => {
+    if (!isObject(input)) {
+      return fail([], invalidTypeMessage('object', input))
+    }
+
+    const config = assignDefined<InSourceConfig>(
+      {},
+      {
+        background: isBoolean(input.background) ? input.background : undefined,
+        externalNodeModules: parseLenientStringArray(input.externalNodeModules),
+        generator: isString(input.generator) ? input.generator : undefined,
+        includedFiles: parseLenientStringArray(input.includedFiles),
+        ignoredNodeModules: parseLenientStringArray(input.ignoredNodeModules),
+        memory: input.memory === undefined ? undefined : parseFunctionMemory(input.memory, ['memory']),
+        name: isString(input.name) ? input.name : undefined,
+        nodeBundler: isNodeBundlerName(input.nodeBundler) ? input.nodeBundler : undefined,
+        nodeVersion: isString(input.nodeVersion) ? input.nodeVersion : undefined,
+        region: input.region === undefined ? undefined : parseFunctionRegion(input.region, ['region']),
+        schedule: isString(input.schedule) ? input.schedule : undefined,
+        timeout: isFiniteNumber(input.timeout) ? input.timeout : undefined,
+        vcpu: input.vcpu === undefined ? undefined : parseFunctionVcpu(input.vcpu, ['vcpu']),
+        method: parseMethods(input.method),
+        path: parsePaths(input.path, 'path'),
+        excludedPath: parsePaths(input.excludedPath, 'excludedPath'),
+        preferStatic: isBoolean(input.preferStatic) ? input.preferStatic : undefined,
+        rateLimit: parseRateLimit(input.rateLimit),
+      },
+    )
+
+    if (config.memory !== undefined && config.vcpu !== undefined) {
+      fail(['vcpu'], '`memory` and `vcpu` cannot both be set.')
+    }
+
+    return config
   })
 
-export type InSourceConfig = z.infer<typeof inSourceConfig>
+export interface ServerConfig {
+  excludedPath?: string[]
+  includedFiles?: string[]
+  path?: string[]
+  region?: ServerRegion
+  scale?: { min?: number; max?: number }
+  size?: ServerSize
+}
 
-export const serverConfig = z
-  .object({
-    excludedPath: paths,
-    includedFiles: z.array(z.string()).optional(),
-    path: paths,
-    region: serverRegion.optional(),
-    scale: serverScale.optional(),
-    size: serverSize.optional(),
+const SERVER_CONFIG_KEYS = ['excludedPath', 'includedFiles', 'path', 'region', 'scale', 'size']
+
+const parseStringArray = (input: unknown, key: string): string[] | undefined => {
+  if (input === undefined) {
+    return
+  }
+
+  if (!Array.isArray(input)) {
+    return fail([key], invalidTypeMessage('array', input))
+  }
+
+  const invalidIndex = input.findIndex((item) => !isString(item))
+
+  if (invalidIndex !== -1) {
+    fail([key, invalidIndex], invalidTypeMessage('string', input[invalidIndex]))
+  }
+
+  return [...(input as string[])]
+}
+
+/**
+ * Validates and normalizes the configuration of a Netlify Server. Unlike the
+ * configuration of a function, any unknown or invalid property is reported.
+ */
+export const validateServerConfig = (input: unknown): ValidationResult<ServerConfig> =>
+  validate(() => {
+    if (!isObject(input)) {
+      return fail([], invalidTypeMessage('object', input))
+    }
+
+    const config = assignDefined<ServerConfig>(
+      {},
+      {
+        excludedPath: parsePaths(input.excludedPath, 'excludedPath'),
+        includedFiles: parseStringArray(input.includedFiles, 'includedFiles'),
+        path: parsePaths(input.path, 'path'),
+        region: input.region === undefined ? undefined : parseServerRegion(input.region, ['region']),
+        scale: input.scale === undefined ? undefined : parseServerScale(input.scale, ['scale']),
+        size: input.size === undefined ? undefined : parseServerSize(input.size, ['size']),
+      },
+    )
+
+    rejectUnrecognizedKeys(input, SERVER_CONFIG_KEYS, [])
+
+    return config
   })
-  .strict()
-
-export type ServerConfig = z.infer<typeof serverConfig>
 
 /**
  * Resolves the default export expression to an ObjectExpression if possible,
@@ -277,19 +416,18 @@ const getWrappedConfigExport = (nodes: Statement[], getAllBindings: BindingMetho
 }
 
 const parseServerConfig = (config: Record<string, unknown>, functionName: string): InSourceConfig => {
-  const { data, error, success } = serverConfig.safeParse(config)
+  const result = validateServerConfig(config)
 
-  if (success) {
-    return data
+  if (result.success) {
+    return result.data
   }
 
-  const [issue] = error.issues
-  const message =
-    issue.code === 'unrecognized_keys'
-      ? `Netlify Server does not support the ${issue.keys
-          .map((key) => `'${[...issue.path, key].join('.')}'`)
-          .join(', ')} configuration ${issue.keys.length === 1 ? 'property' : 'properties'}`
-      : `Netlify Server has a configuration error on '${issue.path.join('.')}': ${issue.message}`
+  const { issue } = result
+  const message = issue.unrecognizedKeys
+    ? `Netlify Server does not support the ${issue.unrecognizedKeys
+        .map((key) => `'${[...issue.path, key].join('.')}'`)
+        .join(', ')} configuration ${issue.unrecognizedKeys.length === 1 ? 'property' : 'properties'}`
+    : `Netlify Server has a configuration error on '${issue.path.join('.')}': ${issue.message}`
 
   throw new FunctionBundlingUserError(message, { functionName, runtime: RUNTIME.JAVASCRIPT })
 }
@@ -357,9 +495,11 @@ export const parseSource = (
     // named export exists.
     const inlineConfig = getConfigFromDefaultExport(defaultExportExpression, getAllBindings)
     const mergedConfigExport = configExport ?? inlineConfig ?? {}
-    const { data, error, success } = inSourceConfig.safeParse(mergedConfigExport)
+    const validation = validateInSourceConfig(mergedConfigExport)
 
-    if (success) {
+    if (validation.success) {
+      const { data } = validation
+
       result.config = data
       result.excludedRoutes = getRoutes(functionName, data.excludedPath)
       result.routes = getRoutes(functionName, data.path).map((route) => ({
@@ -373,7 +513,7 @@ export const parseSource = (
       }
     } else {
       // TODO: Handle multiple errors.
-      const [issue] = error.issues
+      const { issue } = validation
 
       throw new FunctionBundlingUserError(
         `Function ${functionName} has a configuration error on '${issue.path.join('.')}': ${issue.message}`,

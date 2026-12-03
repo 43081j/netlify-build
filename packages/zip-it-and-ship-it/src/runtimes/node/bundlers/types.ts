@@ -1,5 +1,4 @@
 import type { Message } from 'esbuild'
-import { z } from 'zod'
 
 import type { FunctionConfig } from '../../../config.js'
 import type { FeatureFlags } from '../../../feature_flags.js'
@@ -17,9 +16,10 @@ export const NODE_BUNDLER = {
   NONE: 'none',
 } as const
 
-export const nodeBundler = z.enum(NODE_BUNDLER)
+export type NodeBundlerName = ObjectValues<typeof NODE_BUNDLER>
 
-export type NodeBundlerName = z.infer<typeof nodeBundler>
+export const isNodeBundlerName = (input: unknown): input is NodeBundlerName =>
+  Object.values<unknown>(NODE_BUNDLER).includes(input)
 
 /* Why a bundler was used to bundle a given function */
 export const BUNDLER_REASON = {

@@ -1,5 +1,3 @@
-import { z } from 'zod'
-
 import type { FeatureFlags } from '../../../feature_flags.js'
 import { ObjectValues } from '../../../types/utils.js'
 
@@ -10,9 +8,7 @@ export const MODULE_FORMAT = {
   ESM: 'esm',
 } as const
 
-export const moduleFormat = z.enum(MODULE_FORMAT)
-
-export type ModuleFormat = z.infer<typeof moduleFormat>
+export type ModuleFormat = ObjectValues<typeof MODULE_FORMAT>
 
 export const MODULE_FILE_EXTENSION = {
   CJS: '.cjs',

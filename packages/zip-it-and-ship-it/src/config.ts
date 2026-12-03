@@ -6,16 +6,23 @@ import isPathInside from 'is-path-inside'
 // @ts-expect-error(serhalp) -- Remove once https://github.com/schnittstabil/merge-options/pull/28 is merged, or replace
 // this dependency.
 import mergeOptions from 'merge-options'
-import { z } from 'zod'
 
 import { FunctionSource } from './function.js'
-import { nodeBundler } from './runtimes/node/bundlers/types.js'
-import { moduleFormat } from './runtimes/node/utils/module_format.js'
+import type { NodeBundlerName } from './runtimes/node/bundlers/types.js'
+import type { ModuleFormat } from './runtimes/node/utils/module_format.js'
 import { minimatch } from './utils/matching.js'
 import { parseMemoryMB } from './utils/parse_memory.js'
+import {
+  type PropertyPath,
+  fail,
+  invalidOptionMessage,
+  invalidTypeMessage,
+  isObject,
+  rejectUnrecognizedKeys,
+} from './utils/validation.js'
 
-// We only need the list of valid region codes here (to feed into Zod's
-// `enum` for runtime validation). The natural shape would be a literal
+// We only need the list of valid region codes here (for runtime
+// validation). The natural shape would be a literal
 // array, but TypeScript has no way to enforce that an array contains every
 // member of a union type — it can only check that each element belongs to
 // the union, not that none are missing.
@@ -39,85 +46,151 @@ const FUNCTION_REGION_KEYS = {
   yul: null,
 } as const satisfies Record<FunctionRegion, null>
 
-const FUNCTION_REGION_CODES = Object.keys(FUNCTION_REGION_KEYS) as [FunctionRegion, ...FunctionRegion[]]
+const FUNCTION_REGION_CODES = Object.keys(FUNCTION_REGION_KEYS) as FunctionRegion[]
 
-// Accept any casing in source (`iad`, `IAD`, `Iad`) but normalize to lower
-// case before validating and writing to the manifest.
-const functionRegion = z.preprocess(
-  (input) => (typeof input === 'string' ? input.toLowerCase() : input),
-  z.enum(FUNCTION_REGION_CODES),
-)
+const parseOption = <T extends string>(input: unknown, options: readonly T[], path: PropertyPath): T => {
+  // Accept any casing in source (`iad`, `IAD`, `Iad`) but normalize to lower
+  // case before validating and writing to the manifest.
+  const option = typeof input === 'string' ? input.toLowerCase() : input
+
+  if (!options.includes(option as T)) {
+    fail(path, invalidOptionMessage(options))
+  }
+
+  return option as T
+}
+
+export const parseFunctionRegion = (input: unknown, path: PropertyPath) =>
+  parseOption(input, FUNCTION_REGION_CODES, path)
 
 const SERVER_REGION_CODES = ['cmh', 'fra'] as const
 
-export const serverRegion = z.preprocess(
-  (input) => (typeof input === 'string' ? input.toLowerCase() : input),
-  z.enum(SERVER_REGION_CODES),
-)
+export type ServerRegion = (typeof SERVER_REGION_CODES)[number]
+
+export const parseServerRegion = (input: unknown, path: PropertyPath) => parseOption(input, SERVER_REGION_CODES, path)
 
 const SERVER_SIZES = ['small', 'medium', 'large'] as const
 
-export const serverSize = z.preprocess(
-  (input) => (typeof input === 'string' ? input.toLowerCase() : input),
-  z.enum(SERVER_SIZES),
-)
+export type ServerSize = (typeof SERVER_SIZES)[number]
 
-const integerAtLeast = (min: number) => {
-  const message = `Must be an integer greater than or equal to ${String(min)}`
+export const parseServerSize = (input: unknown, path: PropertyPath) => parseOption(input, SERVER_SIZES, path)
 
-  return z.number({ message }).int({ message }).min(min, { message }).optional()
+const parseIntegerAtLeast = (input: unknown, min: number, path: PropertyPath): number | undefined => {
+  if (input === undefined) {
+    return
+  }
+
+  if (typeof input !== 'number' || !Number.isSafeInteger(input) || input < min) {
+    fail(path, `Must be an integer greater than or equal to ${String(min)}`)
+  }
+
+  return input as number
 }
 
 export const isValidRange = ({ min, max }: { min?: number; max?: number }) =>
   min === undefined || max === undefined || min <= max
 
-export const serverScale = z
-  .object({
-    min: integerAtLeast(0),
-    max: integerAtLeast(1),
-  })
-  .strict()
-  .refine(isValidRange, { message: "'min' cannot be greater than 'max'" })
+const SERVER_SCALE_KEYS = ['min', 'max']
+
+export const parseServerScale = (input: unknown, path: PropertyPath): { min?: number; max?: number } => {
+  if (!isObject(input)) {
+    return fail(path, invalidTypeMessage('object', input))
+  }
+
+  const scale: { min?: number; max?: number } = {}
+  const min = parseIntegerAtLeast(input.min, 0, [...path, 'min'])
+  const max = parseIntegerAtLeast(input.max, 1, [...path, 'max'])
+
+  if (min !== undefined) {
+    scale.min = min
+  }
+
+  if (max !== undefined) {
+    scale.max = max
+  }
+
+  rejectUnrecognizedKeys(input, SERVER_SCALE_KEYS, path)
+
+  if (!isValidRange(scale)) {
+    fail(path, "'min' cannot be greater than 'max'")
+  }
+
+  return scale
+}
+
+const parseNumber = (input: unknown, path: PropertyPath): number => {
+  if (typeof input !== 'number' || !Number.isFinite(input)) {
+    fail(path, invalidTypeMessage('number', input))
+  }
+
+  return input as number
+}
 
 const FUNCTION_MEMORY_MIN_MB = 1024
 const FUNCTION_MEMORY_MAX_MB = 4096
 
-const functionMemory = z.preprocess(
-  (input) => (typeof input === 'string' || typeof input === 'number' ? parseMemoryMB(input) : input),
-  z.number().int().min(FUNCTION_MEMORY_MIN_MB).max(FUNCTION_MEMORY_MAX_MB),
-)
+export const parseFunctionMemory = (input: unknown, path: PropertyPath): number => {
+  const memory = parseNumber(
+    typeof input === 'string' || typeof input === 'number' ? parseMemoryMB(input) : input,
+    path,
+  )
+
+  if (!Number.isInteger(memory)) {
+    fail(path, invalidTypeMessage('int', memory))
+  }
+
+  if (memory < FUNCTION_MEMORY_MIN_MB) {
+    fail(path, `Too small: expected number to be >=${String(FUNCTION_MEMORY_MIN_MB)}`)
+  }
+
+  if (memory > FUNCTION_MEMORY_MAX_MB) {
+    fail(path, `Too big: expected number to be <=${String(FUNCTION_MEMORY_MAX_MB)}`)
+  }
+
+  return memory
+}
 
 const FUNCTION_VCPU_MIN = 0.5
 const FUNCTION_VCPU_MAX = 2
 
-const functionVcpu = z.number().min(FUNCTION_VCPU_MIN).max(FUNCTION_VCPU_MAX)
+export const parseFunctionVcpu = (input: unknown, path: PropertyPath): number => {
+  const vcpu = parseNumber(input, path)
 
-export const functionConfigShape = z.object({
-  background: z.boolean().optional().catch(undefined),
-  externalNodeModules: z.array(z.string()).optional().catch([]),
-  generator: z.string().optional().catch(undefined),
-  includedFiles: z.array(z.string()).optional().catch([]),
-  includedFilesBasePath: z.string().optional().catch(undefined),
-  ignoredNodeModules: z.array(z.string()).optional().catch([]),
-  name: z.string().optional().catch(undefined),
-  nodeBundler: nodeBundler.optional().catch(undefined),
-  nodeSourcemap: z.boolean().optional().catch(undefined),
-  nodeVersion: z.string().optional().catch(undefined),
-  memory: functionMemory.optional(),
-  region: functionRegion.optional(),
-  rustTargetDirectory: z.string().optional().catch(undefined),
-  schedule: z.string().optional().catch(undefined),
-  timeout: z.number().optional().catch(undefined),
-  vcpu: functionVcpu.optional(),
-  zipGo: z.boolean().optional().catch(undefined),
+  if (vcpu < FUNCTION_VCPU_MIN) {
+    fail(path, `Too small: expected number to be >=${String(FUNCTION_VCPU_MIN)}`)
+  }
+
+  if (vcpu > FUNCTION_VCPU_MAX) {
+    fail(path, `Too big: expected number to be <=${String(FUNCTION_VCPU_MAX)}`)
+  }
+
+  return vcpu
+}
+
+interface FunctionConfig {
+  background?: boolean
+  externalNodeModules?: string[]
+  generator?: string
+  includedFiles?: string[]
+  includedFilesBasePath?: string
+  ignoredNodeModules?: string[]
+  name?: string
+  nodeBundler?: NodeBundlerName
+  nodeSourcemap?: boolean
+  nodeVersion?: string
+  memory?: number
+  region?: FunctionRegion
+  rustTargetDirectory?: string
+  schedule?: string
+  timeout?: number
+  vcpu?: number
+  zipGo?: boolean
 
   // Temporary configuration property, only meant to be used by the deploy
   // configuration API. Once we start emitting ESM files for all ESM functions,
   // we can remove this.
-  nodeModuleFormat: moduleFormat.optional().catch(undefined),
-})
-
-type FunctionConfig = z.infer<typeof functionConfigShape>
+  nodeModuleFormat?: ModuleFormat
+}
 
 interface FunctionConfigFile {
   config: FunctionConfig

@@ -6,7 +6,7 @@ import { isValidRange } from './config.js'
 import type { FeatureFlags } from './feature_flags.js'
 import type { FunctionSource } from './function.js'
 import { getFunctionFromPath } from './runtimes/index.js'
-import { parseFile, serverConfig, type ServerConfig } from './runtimes/node/in_source_config/index.js'
+import { parseFile, validateServerConfig, type ServerConfig } from './runtimes/node/in_source_config/index.js'
 import { RUNTIME, type RuntimeName } from './runtimes/runtime.js'
 import type { RuntimeCache } from './utils/cache.js'
 import { FunctionBundlingUserError } from './utils/error.js'
@@ -87,13 +87,13 @@ export interface NetlifyServerConfig {
 }
 
 const parseNetlifyServerConfig = (config: NetlifyServerConfig = {}): ServerConfig => {
-  const { data, error, success } = serverConfig.safeParse(config)
+  const result = validateServerConfig(config)
 
-  if (success) {
-    return data
+  if (result.success) {
+    return result.data
   }
 
-  const [issue] = error.issues
+  const { issue } = result
   const location = issue.path.length === 0 ? '' : ` on '${issue.path.join('.')}'`
 
   throw new FunctionBundlingUserError(
