@@ -1,4 +1,3 @@
-import * as z from 'zod'
 import type { NetlifyAPI } from '@netlify/api'
 
 import { getEnvelope } from '../env/envelope.js'
@@ -159,29 +158,55 @@ const getAccounts = async function (api: NetlifyAPI): Promise<MinimalAccount[]> 
   }
 }
 
-const ExtensionResponseSchema = z.array(
-  z.object({
-    // ndhoule: The `author` and `extension_token` fields are not sent by the .../safe endpoint;
-    // we're normalizing them to empty values here to preserve...uh, whatever backward compatibility
-    // this is supposed to offer.
-    //
-    // At this point, I'm unsure if modern `@netlify/config` callers can end up in the .../safe
-    // codepath. This would be bad: extension-injected build hooks are far removed from this code
-    // path and have no way of knowing whether or not a specific consumer is in this legacy code
-    // path. They might call the Netlify API expecting to have an API token available to them when
-    // they really don't. For the time being, I've added instrumentation to Jigsaw to help us figure
-    // out if this is dead code or actually supports current users.
-    author: z.string().optional(),
-    extension_token: z.string().optional(),
-    has_build: z.boolean(),
-    name: z.string(),
-    slug: z.string(),
-    version: z.string(),
+const isOptionalString = (value: unknown): value is string | undefined =>
+  value === undefined || typeof value === 'string'
 
-    // Returned by API, but unused. Leaving this here for the sake of documentation.
-    // has_connector: z.boolean(),
-  }),
-)
+const parseExtension = function (value: unknown): Extension {
+  if (typeof value !== 'object' || value === null) {
+    throw new Error('Invalid extension in response')
+  }
+
+  // ndhoule: The `author` and `extension_token` fields are not sent by the .../safe endpoint;
+  // we're normalizing them to empty values here to preserve...uh, whatever backward compatibility
+  // this is supposed to offer.
+  //
+  // At this point, I'm unsure if modern `@netlify/config` callers can end up in the .../safe
+  // codepath. This would be bad: extension-injected build hooks are far removed from this code
+  // path and have no way of knowing whether or not a specific consumer is in this legacy code
+  // path. They might call the Netlify API expecting to have an API token available to them when
+  // they really don't. For the time being, I've added instrumentation to Jigsaw to help us figure
+  // out if this is dead code or actually supports current users.
+  //
+  // `has_connector` is returned by API, but unused.
+  const { author, extension_token, has_build, name, slug, version } = value as Record<string, unknown>
+
+  if (
+    !isOptionalString(author) ||
+    !isOptionalString(extension_token) ||
+    typeof has_build !== 'boolean' ||
+    typeof name !== 'string' ||
+    typeof slug !== 'string' ||
+    typeof version !== 'string'
+  ) {
+    throw new Error('Invalid extension in response')
+  }
+
+  const extension: Extension = { has_build, name, slug, version }
+  if (author !== undefined) {
+    extension.author = author
+  }
+  if (extension_token !== undefined) {
+    extension.extension_token = extension_token
+  }
+  return extension
+}
+
+const parseExtensions = function (value: unknown): Extension[] {
+  if (!Array.isArray(value)) {
+    throw new Error('Invalid extensions response')
+  }
+  return value.map(parseExtension)
+}
 
 type GetExtensionsOptions = {
   siteId?: string
@@ -247,7 +272,7 @@ export const getExtensions = async function ({
     if (res.status !== 200) {
       throw new Error(`Unexpected status code ${res.status} from fetching extensions`)
     }
-    return ExtensionResponseSchema.parse(await res.json())
+    return parseExtensions(await res.json())
   } catch (err: unknown) {
     return throwUserError(
       `Failed retrieving extensions for site ${siteId}: ${err instanceof Error ? err.message : 'unknown error'}. ${ERROR_CALL_TO_ACTION}`,
